@@ -1,9 +1,19 @@
 import * as vscode from 'vscode';
 import * as https from 'https';
 import * as http from 'http';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
 import { exec } from 'child_process';
-import { parseWindowsProcessList, parseWindowsPorts, parseUnixProcessList, parseUnixPorts } from './parser';
-import { formatTimeRemaining, isDailyModel, isWeeklyModel, isExternalModel, selectBestModel } from './quotaUtils';
+import {
+    parseWindowsProcessList,
+    parseWindowsPorts,
+    parseUnixProcessList,
+    parseUnixPorts,
+    parseDaemonHubJson,
+    parseActiveModelFromStatePbtxt
+} from './parser';
+import { formatTimeRemaining, isDailyModel, isWeeklyModel, isExternalModel, selectBestModel, parseResetTime } from './quotaUtils';
 
 let dailyStatusBarItem: vscode.StatusBarItem;
 let weeklyStatusBarItem: vscode.StatusBarItem;
@@ -98,11 +108,17 @@ export async function activate(context: vscode.ExtensionContext) {
         let detailMsg = "M.I.K.E. Quota Status:\n\n";
         let hasData = false;
 
+        const formatResetClock = (resetTime: any): string | undefined => {
+            const ms = parseResetTime(resetTime);
+            return isNaN(ms) ? undefined : new Date(ms).toLocaleTimeString();
+        };
+
         if (info.daily) {
             const p = Math.round(info.daily.quotaInfo.remainingFraction * 100);
             const activeMarker = info.daily.modelOrAlias?.model === activeModelId ? " ● [Active]" : "";
-            const resetStr = formatTimeRemaining(info.daily.quotaInfo.resetTime);
-            detailMsg += `DAILY/HOURLY (${info.daily.label})${activeMarker}: ${p}% (Resets in ${resetStr} at ${new Date(info.daily.quotaInfo.resetTime).toLocaleTimeString()})\n`;
+            const resetClock = formatResetClock(info.daily.quotaInfo.resetTime);
+            const resetSuffix = resetClock ? ` (Resets in ${formatTimeRemaining(info.daily.quotaInfo.resetTime)} at ${resetClock})` : "";
+            detailMsg += `DAILY/HOURLY (${info.daily.label})${activeMarker}: ${p}%${resetSuffix}\n`;
             hasData = true;
         } else {
             detailMsg += `DAILY/HOURLY: Unknown / Not Configured\n`;
@@ -111,8 +127,9 @@ export async function activate(context: vscode.ExtensionContext) {
         if (info.weekly) {
             const p = Math.round(info.weekly.quotaInfo.remainingFraction * 100);
             const activeMarker = info.weekly.modelOrAlias?.model === activeModelId ? " ● [Active]" : "";
-            const resetStr = formatTimeRemaining(info.weekly.quotaInfo.resetTime);
-            detailMsg += `WEEKLY (${info.weekly.label})${activeMarker}: ${p}% (Resets in ${resetStr} at ${new Date(info.weekly.quotaInfo.resetTime).toLocaleTimeString()})\n`;
+            const resetClock = formatResetClock(info.weekly.quotaInfo.resetTime);
+            const resetSuffix = resetClock ? ` (Resets in ${formatTimeRemaining(info.weekly.quotaInfo.resetTime)} at ${resetClock})` : "";
+            detailMsg += `WEEKLY (${info.weekly.label})${activeMarker}: ${p}%${resetSuffix}\n`;
             hasData = true;
         } else {
             detailMsg += `WEEKLY: Unknown / Not Configured\n`;
@@ -133,8 +150,11 @@ export async function activate(context: vscode.ExtensionContext) {
                 const percentage = Math.round(m.quotaInfo.remainingFraction * 100);
                 const isActive = m.modelOrAlias?.model === activeModelId;
                 const activeMarker = isActive ? " ● [Active]" : "";
-                const resetTimeStr = new Date(m.quotaInfo.resetTime).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-                detailMsg += `• ${m.label}${activeMarker}: ${percentage}% (Resets at ${resetTimeStr})\n`;
+                const resetMs = parseResetTime(m.quotaInfo.resetTime);
+                const resetSuffix = isNaN(resetMs)
+                    ? ""
+                    : ` (Resets at ${new Date(resetMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })})`;
+                detailMsg += `• ${m.label}${activeMarker}: ${percentage}%${resetSuffix}\n`;
             });
         }
 
@@ -207,23 +227,49 @@ async function updateQuotaData(context: vscode.ExtensionContext, manual: boolean
     lastFetchTime = now;
 
     try {
-        const { ports, csrfToken } = await findLanguageServerInfo();
-
-        // Fetch new quota summary
-        let summaryRes: any = null;
-        try {
-            summaryRes = await fetchEndpoint(ports, csrfToken, '/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary');
-        } catch {
-            // Ignore error, will fallback
+        const candidates = await findLanguageServerCandidates();
+        if (candidates.length === 0) {
+            throw new Error("Language Server not running.");
         }
 
-        const cascadeData = await fetchEndpoint(ports, csrfToken, '/exa.language_server_pb.LanguageServerService/GetCascadeModelConfigData');
+        let summaryRes: any = null;
+        let cascadeData: any = null;
+        let lastConnectError: any = null;
+        let usedSource = '';
+
+        for (const candidate of candidates) {
+            try {
+                let candidateSummary: any = null;
+                try {
+                    candidateSummary = await fetchEndpoint(candidate.ports, candidate.csrfToken, '/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary');
+                } catch {
+                    // Ignore summary error, will try cascade
+                }
+                const candidateCascade = await fetchEndpoint(candidate.ports, candidate.csrfToken, '/exa.language_server_pb.LanguageServerService/GetCascadeModelConfigData');
+                summaryRes = candidateSummary;
+                cascadeData = candidateCascade;
+                usedSource = candidate.source;
+                break;
+            } catch (e) {
+                lastConnectError = e;
+            }
+        }
+
+        if (!cascadeData) {
+            throw lastConnectError || new Error("Failed to connect to Language Server.");
+        }
+
         const allModels = cascadeData.clientModelConfigs || [];
 
-        const geminiExt = vscode.extensions.getExtension('google.geminicodeassist') || vscode.extensions.getExtension('antigravity') || vscode.extensions.getExtension('google.agy');
+        const geminiExt = vscode.extensions.getExtension('google.google-antigravity') || vscode.extensions.getExtension('google.geminicodeassist') || vscode.extensions.getExtension('antigravity') || vscode.extensions.getExtension('google.agy');
+
+        // Extract all models with active quotaInfo
+        allModelsWithQuotas = allModels.filter((m: any) => m.quotaInfo);
+        activeModelId = readActiveModelFromState() || cascadeData.defaultOverrideModelConfig?.modelOrAlias?.model;
 
         const debugLogContent = [
             `=== Quota Refresh [${new Date().toLocaleTimeString()}] ===`,
+            `Server Source: ${usedSource}`,
             `Active Model ID: ${activeModelId}`,
             `Total Models: ${allModels.length}`,
             `Target Extension: ${geminiExt?.id} (active: ${geminiExt?.isActive})`,
@@ -238,10 +284,6 @@ async function updateQuotaData(context: vscode.ExtensionContext, manual: boolean
         }
 
         lastSeenModels = allModels.map((m: any) => `- ${m.label} (Has Quota: ${!!m.quotaInfo})`);
-
-        // Extract all models with active quotaInfo
-        allModelsWithQuotas = allModels.filter((m: any) => m.quotaInfo);
-        activeModelId = cascadeData.defaultOverrideModelConfig?.modelOrAlias?.model;
 
         let dailyBucket = null;
         let weeklyBucket = null;
@@ -268,6 +310,27 @@ async function updateQuotaData(context: vscode.ExtensionContext, manual: boolean
                             extBucket = bucketQuota;
                         }
                     }
+                }
+            }
+        }
+
+        // Reconcile 5-hour Gemini bucket with fresher live model quotaInfo from GetCascadeModelConfigData
+        // when both refer to the same reset window (RetrieveUserQuotaSummary can lag behind per-turn updates).
+        if (dailyBucket && allModelsWithQuotas.length > 0) {
+            const geminiModels = allModelsWithQuotas.filter((m: any) => !isExternalModel(m));
+            const liveModel = selectBestModel(geminiModels, activeModelId);
+            if (liveModel && typeof liveModel.quotaInfo?.remainingFraction === 'number') {
+                const summaryReset = parseResetTime(dailyBucket.quotaInfo.resetTime);
+                const liveReset = parseResetTime(liveModel.quotaInfo.resetTime);
+                const sameWindow = !isNaN(summaryReset) && !isNaN(liveReset) && Math.abs(summaryReset - liveReset) <= 5 * 60 * 1000;
+                if (sameWindow && liveModel.quotaInfo.remainingFraction < dailyBucket.quotaInfo.remainingFraction) {
+                    dailyBucket = {
+                        ...dailyBucket,
+                        quotaInfo: {
+                            ...dailyBucket.quotaInfo,
+                            remainingFraction: liveModel.quotaInfo.remainingFraction
+                        }
+                    };
                 }
             }
         }
@@ -389,10 +452,11 @@ function updateSingleItem(item: vscode.StatusBarItem, data: any, icon: string, l
 
     const percentage = Math.round(data.quotaInfo.remainingFraction * 100);
 
-    if (showTime) {
+    if (showTime && !isNaN(parseResetTime(data.quotaInfo.resetTime))) {
+        const resetMs = parseResetTime(data.quotaInfo.resetTime);
         const timeRemaining = formatTimeRemaining(data.quotaInfo.resetTime);
         item.text = `${icon} ${percentage}% ${timeRemaining}`;
-        item.tooltip = `${label} Quota (${data.label})\nResets in: ${timeRemaining}\nAt: ${new Date(data.quotaInfo.resetTime).toLocaleTimeString()}\nClick for details & History Plot.`;
+        item.tooltip = `${label} Quota (${data.label})\nResets in: ${timeRemaining}\nAt: ${new Date(resetMs).toLocaleTimeString()}\nClick for details & History Plot.`;
     } else {
         item.text = `${icon} ${percentage}%`;
         item.tooltip = `${label} Quota (${data.label})\nRemaining: ${percentage}%\nClick for details & History Plot.`;
@@ -424,7 +488,104 @@ function checkAlerts(key: string, data: any) {
     lastKnownPercentages[key] = percentage;
 }
 
-function findLanguageServerInfo(): Promise<{ port: number; ports: number[]; csrfToken: string }> {
+interface ServerCandidate {
+    ports: number[];
+    csrfToken: string;
+    source: string;
+}
+
+function isPidAlive(pid: number): boolean {
+    try {
+        process.kill(pid, 0);
+        return true;
+    } catch (e: any) {
+        return e && e.code === 'EPERM';
+    }
+}
+
+function readActiveModelFromState(): string | undefined {
+    const statePaths = [
+        path.join(os.homedir(), '.gemini', 'antigravity', 'antigravity_state.pbtxt'),
+        path.join(os.homedir(), '.gemini', 'antigravity-ide', 'antigravity_state.pbtxt')
+    ];
+    for (const p of statePaths) {
+        try {
+            if (fs.existsSync(p)) {
+                const raw = fs.readFileSync(p, 'utf8');
+                const model = parseActiveModelFromStatePbtxt(raw);
+                if (model) return model;
+            }
+        } catch {
+            // Ignore unreadable state file
+        }
+    }
+    return undefined;
+}
+
+function discoverDaemonServers(): ServerCandidate[] {
+    const daemonDirs = [
+        path.join(os.homedir(), '.gemini', 'antigravity', 'daemon'),
+        path.join(os.homedir(), '.gemini', 'antigravity-ide', 'daemon')
+    ];
+
+    const entries: { mtimeMs: number; candidate: ServerCandidate }[] = [];
+
+    for (const dir of daemonDirs) {
+        try {
+            if (!fs.existsSync(dir)) continue;
+            const files = fs.readdirSync(dir).filter(f => f.endsWith('.json'));
+            for (const file of files) {
+                const fullPath = path.join(dir, file);
+                try {
+                    const stat = fs.statSync(fullPath);
+                    const raw = fs.readFileSync(fullPath, 'utf8');
+                    const parsed = parseDaemonHubJson(raw);
+                    if (!parsed) continue;
+                    if (!isPidAlive(parsed.pid)) continue;
+                    entries.push({
+                        mtimeMs: stat.mtimeMs,
+                        candidate: {
+                            ports: parsed.ports,
+                            csrfToken: parsed.csrfToken,
+                            source: `daemon:${file} (pid=${parsed.pid}, ls=${parsed.lsVersion || 'unknown'})`
+                        }
+                    });
+                } catch {
+                    // Ignore malformed or vanished daemon files
+                }
+            }
+        } catch {
+            // Ignore unreadable daemon dir
+        }
+    }
+
+    // Prefer most recently updated live daemon file first (typically the active Antigravity IDE hub)
+    entries.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    return entries.map(e => e.candidate);
+}
+
+async function findLanguageServerCandidates(): Promise<ServerCandidate[]> {
+    const candidates: ServerCandidate[] = discoverDaemonServers();
+
+    // Also include legacy process-list discovery as a fallback for older Antigravity builds
+    try {
+        const legacy = await findLanguageServerInfoFromProcessList();
+        const duplicate = candidates.some(c => c.csrfToken === legacy.csrfToken);
+        if (!duplicate) {
+            candidates.push({
+                ports: legacy.ports,
+                csrfToken: legacy.csrfToken,
+                source: `process-list (port=${legacy.port})`
+            });
+        }
+    } catch {
+        // Ignore process-list failure if daemon discovery already succeeded
+    }
+
+    return candidates;
+}
+
+function findLanguageServerInfoFromProcessList(): Promise<{ port: number; ports: number[]; csrfToken: string }> {
     return new Promise((resolve, reject) => {
         const isWindows = process.platform === 'win32';
 

@@ -5,6 +5,12 @@ All notable changes to the "Minimal Intelligent Kuota Extension" (MIKE-Quota) wi
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.4.1] - 2026-11-30
+
+### Added
+* **Antigravity Daemon Hub & State Discovery:** Added direct discovery support for `~/.gemini/antigravity/daemon/hub_*.json` (`ls_*.json`) files and active model extraction from `antigravity_state.pbtxt`, with fallback to process-list discovery.
+* **Resilient Reset Time Parsing:** Improved reset timestamp parsing and formatting across status bar tooltips and quota detail views.
+
 ## [2.4.0] - 2026-11-02
 
 ### Changed

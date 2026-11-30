@@ -6,6 +6,53 @@ export interface LSInfo {
     extensionServerCsrfToken?: string;
 }
 
+export interface DaemonHubInfo {
+    pid: number;
+    csrfToken: string;
+    ports: number[];
+    lsVersion?: string;
+}
+
+/**
+ * Parses an Antigravity daemon discovery file (~/.gemini/antigravity/daemon/hub_<port>.json or ls_*.json)
+ */
+export function parseDaemonHubJson(raw: string): DaemonHubInfo | null {
+    try {
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object') {
+            return null;
+        }
+        const pid = typeof parsed.pid === 'number' ? parsed.pid : parseInt(parsed.pid, 10);
+        const csrfToken = typeof parsed.csrfToken === 'string' ? parsed.csrfToken.trim() : '';
+        if (!pid || isNaN(pid) || !csrfToken) {
+            return null;
+        }
+        const rawPorts = [parsed.httpsPort, parsed.httpPort, parsed.localHttpPort, parsed.lspPort]
+            .map((p: any) => (typeof p === 'number' ? p : parseInt(p, 10)))
+            .filter((p: number) => Number.isInteger(p) && p > 0);
+        const ports = Array.from(new Set(rawPorts));
+        if (ports.length === 0) {
+            return null;
+        }
+        return {
+            pid,
+            csrfToken,
+            ports,
+            lsVersion: typeof parsed.lsVersion === 'string' ? parsed.lsVersion : undefined
+        };
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * Extracts last_selected_agent_model from ~/.gemini/antigravity/antigravity_state.pbtxt
+ */
+export function parseActiveModelFromStatePbtxt(raw: string): string | undefined {
+    const match = raw.match(/last_selected_agent_model\s*:\s*"?([A-Za-z0-9_.-]+)"?/);
+    return match ? match[1] : undefined;
+}
+
 /**
  * Parses the PowerShell output from Get-WmiObject Win32_Process
  */

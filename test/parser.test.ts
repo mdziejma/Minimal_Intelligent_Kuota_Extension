@@ -1,5 +1,12 @@
 import { expect } from 'chai';
-import { parseWindowsProcessList, parseWindowsPort, parseUnixProcessList, parseUnixPort } from '../src/parser';
+import {
+    parseWindowsProcessList,
+    parseWindowsPort,
+    parseUnixProcessList,
+    parseUnixPort,
+    parseDaemonHubJson,
+    parseActiveModelFromStatePbtxt
+} from '../src/parser';
 
 describe('Parser logic', () => {
 
@@ -73,6 +80,35 @@ describe('Parser logic', () => {
 
         it('should throw error if process line is empty on Unix', () => {
             expect(() => parseUnixProcessList("")).to.throw("No matching processes found.");
+        });
+    });
+
+    describe('Daemon Hub JSON & State Parsers', () => {
+        it('should parse Antigravity daemon hub JSON with httpsPort and httpPort', () => {
+            const raw = JSON.stringify({
+                pid: 3134,
+                httpsPort: 50208,
+                httpPort: 50206,
+                lsVersion: "2.36.0",
+                csrfToken: "daemon-token-abc"
+            });
+            const result = parseDaemonHubJson(raw);
+            expect(result).to.not.be.null;
+            expect(result!.pid).to.equal(3134);
+            expect(result!.csrfToken).to.equal('daemon-token-abc');
+            expect(result!.ports).to.deep.equal([50208, 50206]);
+            expect(result!.lsVersion).to.equal('2.36.0');
+        });
+
+        it('should return null for malformed or incomplete daemon JSON', () => {
+            expect(parseDaemonHubJson("not-json")).to.be.null;
+            expect(parseDaemonHubJson(JSON.stringify({ pid: 1234 }))).to.be.null;
+            expect(parseDaemonHubJson(JSON.stringify({ pid: 1234, csrfToken: "abc" }))).to.be.null;
+        });
+
+        it('should parse last_selected_agent_model from antigravity_state.pbtxt', () => {
+            const pbtxt = 'agent_onboarding_completed: AGENT_ONBOARDING_STATE_COMPLETED\nlast_selected_agent_model:  MODEL_PLACEHOLDER_M437\n';
+            expect(parseActiveModelFromStatePbtxt(pbtxt)).to.equal('MODEL_PLACEHOLDER_M437');
         });
     });
 });
